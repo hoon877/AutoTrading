@@ -1,0 +1,10 @@
+pyqt5
+pyinstaller
+openpyxl
+loguru==0.6.0
+pandas==1.5.1
+numpy==1.23.4
+requests
+urllib3==1.26.15
+bs4
+matplotlib==3.4
