@@ -8,7 +8,7 @@ import datetime
 import pandas as pd
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QLabel, QLineEdit, QPushButton, QHBoxLayout, QSpinBox,
-                             QDoubleSpinBox, QMessageBox, QStatusBar, QListWidget)
+                             QDoubleSpinBox, QMessageBox, QStatusBar, QListWidget, QComboBox)
 from PyQt5.QtCore import QEventLoop, QTimer
 from PyQt5.QAxContainer import QAxWidget
 
@@ -81,11 +81,9 @@ class OrderWorker(threading.Thread):
                 else:
                     # Try tuple form first (works in many PyQt builds), else expand
                     try:
-                        print("에러1")
                         ret = self.ocx.dynamicCall("SendOrder(QString, QString, QString, int, QString, int, int, QString, QString)",[order_name, screen, acc, order_type, code, qty, price,hoga, origin_order_number]
                         )
                     except TypeError:
-                        print("에러2")
                         try:
                             ret = self.ocx.dynamicCall(sig, *params)
                         except Exception as e2:
@@ -114,7 +112,7 @@ class OrderWorker(threading.Thread):
 class KiwoomAutoTrader(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Kiwoom Auto Trader - 실투 버전 (수정본)")
+        self.setWindowTitle("Kiwoom Auto Trader")
         self.setGeometry(200, 200, 900, 640)
         self.status = QStatusBar()
         self.setStatusBar(self.status)
@@ -124,10 +122,11 @@ class KiwoomAutoTrader(QMainWindow):
         self.current_price = {}  # code -> 현재가
         self.positions = {}      # code -> {"qty": int, "buy_price": int}
         self.monitor_list = []   # 순수 코드 목록
+        self.monitor_index = {}  # code → row 인덱스 매핑
 
         # manual action timestamps to prevent immediate auto re-entry
         self.manual_action_ts = {}  # code -> timestamp
-        self.manual_cooldown = 1.0  # seconds cooldown after manual action
+        self.manual_cooldown = 0.1  # seconds cooldown after manual action
 
         # 계좌
         self.account = None
@@ -166,10 +165,15 @@ class KiwoomAutoTrader(QMainWindow):
             self.kiwoom.OnReceiveChejanData.connect(self._on_receive_chejan_data)
         except Exception:
             pass
+        self.kiwoom.OnReceiveConditionVer.connect(self._on_receive_condition_ver)
+        self.kiwoom.OnReceiveTrCondition.connect(self._on_receive_tr_condition)
+        self.kiwoom.OnReceiveRealCondition.connect(self._on_receive_real_condition)
 
         # UI 설정
         self._build_ui()
 
+        # 조건식 저장
+        self.conditions = {}  # 이름 -> index
         # 로그인
         try:
             self.kiwoom.dynamicCall("CommConnect()")
@@ -196,6 +200,12 @@ class KiwoomAutoTrader(QMainWindow):
         self.lbl_connect = QLabel("Not connected")
         h1.addWidget(self.lbl_connect)
 
+        # 🔥 계좌 선택 콤보박스 추가
+        self.account_combo = QComboBox()
+        self.account_combo.currentTextChanged.connect(self._on_account_selected)
+        h1.addWidget(QLabel("계좌 선택"))
+        h1.addWidget(self.account_combo)
+
         btn_get_acc = QPushButton("계좌 조회")
         btn_get_acc.clicked.connect(self._btn_get_account)
         h1.addWidget(btn_get_acc)
@@ -210,7 +220,7 @@ class KiwoomAutoTrader(QMainWindow):
         h2 = QHBoxLayout()
         left_v = QVBoxLayout()
         self.input_code = QLineEdit()
-        self.input_code.setPlaceholderText("종목코드(예:003550) 또는 종목명 입력")
+        self.input_code.setPlaceholderText("종목코드 또는 종목명 입력")
         left_v.addWidget(self.input_code)
 
         btn_add = QPushButton("추가")
@@ -235,14 +245,47 @@ class KiwoomAutoTrader(QMainWindow):
         h2.addLayout(right_v)
         vbox.addLayout(h2)
 
+        # 🔹 조건식 UI
+        left_v.addWidget(QLabel("조건식 목록"))
+        self.cond_list_widget = QListWidget()
+        left_v.addWidget(self.cond_list_widget)
+
+        self.btn_cond_monitor = QPushButton("선택 조건식 실시간 감시 시작")
+        self.btn_cond_monitor.clicked.connect(self._start_selected_condition)
+        left_v.addWidget(self.btn_cond_monitor)
+
+        h2.addLayout(left_v)
+
+        # -------------------------------------
+        # 보유 종목 UI
+        # -------------------------------------
+        vbox.addWidget(QLabel("보유 종목"))
+        self.hold_list_widget = QListWidget()
+        vbox.addWidget(self.hold_list_widget)
+
         # 전략 파라미터
         param_h = QHBoxLayout()
+
+        param_h.addWidget(QLabel("매수 방식"))
+        self.combo_buy_mode = QComboBox()
+        self.combo_buy_mode.addItems(["비중(%)", "고정 수량"])
+        param_h.addWidget(self.combo_buy_mode)
+
+        # ---- 비중 입력 ----
         param_h.addWidget(QLabel("매수 비중(%)"))
         self.spin_alloc = QDoubleSpinBox()
         self.spin_alloc.setRange(0.1, 100)
         self.spin_alloc.setValue(self.allocation_pct)
         param_h.addWidget(self.spin_alloc)
 
+        # ---- 고정 수량 입력 ----
+        param_h.addWidget(QLabel("매수 수량"))
+        self.spin_fixed_qty = QSpinBox()
+        self.spin_fixed_qty.setRange(1, 500000)
+        self.spin_fixed_qty.setValue(10)  # 기본값
+        param_h.addWidget(self.spin_fixed_qty)
+
+        # 익절 / 손절 %
         param_h.addWidget(QLabel("익절(%)"))
         self.spin_take = QDoubleSpinBox()
         self.spin_take.setRange(0.1, 100)
@@ -288,6 +331,27 @@ class KiwoomAutoTrader(QMainWindow):
         central.setLayout(vbox)
         self.setCentralWidget(central)
 
+    # ============================================================
+    # 보유종목 UI 갱신
+    # ============================================================
+    def _update_holdings_ui(self):
+        """잔고 기반으로 보유종목 UI를 갱신 (모든 보유종목 완전 재생성)."""
+        self.hold_list_widget.clear()
+
+        for code, info in self.positions.items():
+            name = info.get("name", "종목명없음")
+            qty = info["qty"]
+            buy = info["buy_price"]
+            cur = info.get("current_price", self.current_price.get(code, 0))
+            eval_price = info.get("eval_price", 0)
+            profit = info.get("profit", 0)
+            text = (
+                f"({code}) {name} | "
+                f"수량:{qty} | 매입가:{buy:,} | 현재가:{cur:,} | "
+                f"평가:{eval_price:,} | 손익:{profit:,}"
+            )
+            self.hold_list_widget.addItem(text)
+
     # -----------------------------
     # 도우미 함수
     # -----------------------------
@@ -312,24 +376,37 @@ class KiwoomAutoTrader(QMainWindow):
     # -----------------------------
     # 로그인 / 계좌
     # -----------------------------
+    def _on_account_selected(self, acc):
+        if acc:
+            self.account = acc
+            self.log(f"선택한 계좌: {acc}")
     def _on_event_connect(self, err_code, *args):
         if int(err_code) == 0:
             self.connected = True
             self.lbl_connect.setText("Connected")
             self.log("로그인 성공")
-
+            self.load_conditions()
             accounts_str = None
             try:
                 accounts_str = self.kiwoom.dynamicCall("GetLoginInfo(QString)", "ACCNO")
             except Exception as e:
                 self.log(f"GetLoginInfo 예외: {e}")
 
+            # 🔥 계좌 목록 파싱
+            acc_list = []
             if accounts_str:
-                for acc in str(accounts_str).split(';'):
-                    if acc.strip():
-                        self.account = acc.strip()
-                        break
-                self.log(f"계좌: {self.account}")
+                acc_list = [acc.strip() for acc in accounts_str.split(";") if acc.strip()]
+
+            if not acc_list:
+                self.log("계좌 없음")
+            else:
+                # 🔥 UI에 계좌 목록 채우기
+                self.account_combo.clear()
+                self.account_combo.addItems(acc_list)
+
+                # 🔥 기본 선택 계좌 설정
+                self.account = acc_list[0]
+                self.log(f"기본 선택 계좌: {self.account}")
             # 로그인 성공 후 바로 잔고 조회
             QTimer.singleShot(1500, self._request_account_balance)
             # (선택) 계좌 비밀번호 창 열기 등
@@ -347,10 +424,22 @@ class KiwoomAutoTrader(QMainWindow):
             self.login_event_loop.exit()
 
     def _btn_get_account(self):
-        if self.account:
-            self.log(f"계좌: {self.account}")
-        else:
-            self.log("계좌 없음")
+        try:
+            accounts_str = self.kiwoom.dynamicCall("GetLoginInfo(QString)", "ACCNO")
+            if not accounts_str:
+                self.log("계좌 조회 실패")
+                return
+
+            acc_list = [acc.strip() for acc in accounts_str.split(";") if acc.strip()]
+            self.account_combo.clear()
+            self.account_combo.addItems(acc_list)
+
+            if acc_list:
+                self.account = acc_list[0]
+                self.log(f"계좌 목록 갱신 완료 → 기본 선택: {self.account}")
+
+        except Exception as e:
+            self.log(f"계좌 조회 버튼 예외: {e}")
 
     # -----------------------------
     # 모니터 관리
@@ -542,6 +631,7 @@ class KiwoomAutoTrader(QMainWindow):
                 pass
 
             self.log(f"[초기등록] 보유 종목 자동 모니터링 등록 -> {code}")
+
     def _on_receive_tr_data(self, screen_no, rqname, trcode, recordname, prev_next,
                             data_len, err_code, msg1, msg2):
         try:
@@ -552,6 +642,7 @@ class KiwoomAutoTrader(QMainWindow):
                 if cnt == 0:
                     self.log("[잔고] 보유 종목 없음")
                     self.positions.clear()
+                    self._update_holdings_ui()
                     return
 
                 updated_positions = {}
@@ -567,13 +658,17 @@ class KiwoomAutoTrader(QMainWindow):
                     raw_code = self._get_comm(trcode, rqname, i, "종목번호") or ""
                     code = raw_code.replace("A", "").strip().zfill(6)
                     if 보유수량 > 0:
-                        updated_positions[code] = {"qty": 보유수량, "buy_price": 매입가}
+                        updated_positions[code] = {"name": 종목명,"current_price": 현재가,"qty": 보유수량, "buy_price": 매입가,
+                            "eval_price": 평가금액,
+                            "profit": 손익금액}
 
                     self.log(f"[잔고] {종목명} | 수량:{보유수량} | 매입가:{매입가} | 현재가:{현재가} | 평가:{평가금액} | 손익:{손익금액}")
                 # positions 갱신
                 self.positions = updated_positions
-                print(self.positions)
-                self._sync_positions_to_monitor()
+
+                # 보유 UI 갱신
+                self._update_holdings_ui()
+
         except Exception as e:
             self.log(f"[TR 에러] {e}")
 
@@ -608,13 +703,31 @@ class KiwoomAutoTrader(QMainWindow):
 
                 self.current_price[sCode] = price
 
-                # UI 업데이트
+                # ------------------------------
+                # (1) 모니터 종목 UI 업데이트
+                # ------------------------------
                 for i in range(self.list_widget.count()):
                     item = self.list_widget.item(i)
                     code = self._extract_code_from_item(item.text())
                     if code == sCode:
                         name_part = item.text().split("(")[0].strip()
-                        item.setText(f"{name_part} ({code}) {price:,}")
+                        item.setText(f"{name_part} ({code})  {price:,}")
+
+                # ------------------------------
+                # (2) 보유 종목 UI 업데이트
+                # ------------------------------
+                for i in range(self.hold_list_widget.count()):
+                    item = self.hold_list_widget.item(i)
+
+                    if item.text().startswith(sCode):
+                        parts = item.text().split("|")
+                        qty = parts[1].split(":")[1].strip()
+                        buy = parts[2].split(":")[1].strip().replace(",", "")
+
+                        new_text = f"{sCode} | 수량:{qty} | 매입가:{int(buy):,} | 현재가:{price:,}"
+                        item.setText(new_text)
+                        # 보유종목 UI
+                self._update_holdings_ui()
         except Exception as e:
             print("RealData Error:", e)
 
@@ -692,15 +805,146 @@ class KiwoomAutoTrader(QMainWindow):
             self.log(f"[Chejan 에러] {e}")
 
     # -----------------------------
+    # 조건식 처리
+    # -----------------------------
+    def load_conditions(self):
+        """GetConditionLoad 호출 → OnReceiveConditionVer 이벤트로 조건식 문자열 받음 → parse_conditions 호출"""
+
+        try:
+            ret = self.kiwoom.dynamicCall("GetConditionLoad()")
+            if ret == 1:
+                self.log("[조건식 요청] 조건식 불러오기 요청 완료")
+            else:
+                self.log(f"[조건식 요청 실패] GetConditionLoad 반환값: {ret}")
+        except Exception as e:
+            self.log(f"[조건식 요청 예외] {e}")
+
+    def _on_receive_condition_ver(self, screen_no, msg):
+        """
+        OnReceiveConditionVer 이벤트 핸들러
+        screen_no : str
+        msg : str -> 'GetConditionNameList()로 가져올 수 있음'
+        """
+        try:
+            raw_conditions = self.kiwoom.dynamicCall("GetConditionNameList()")
+            self.parse_conditions(raw_conditions)
+            self.log("[조건식 이벤트] 조건식 로드 완료")
+        except Exception as e:
+            self.log(f"[조건식 이벤트 예외] {e}")
+
+    def parse_conditions(self, raw):
+        """raw 문자열을 파싱하여 UI에 표시"""
+        if not raw:
+            self.log("[조건식 파싱] 조건식 문자열이 비어 있음")
+            return
+        condition_list = raw.split(";")
+        self.conditions = {}
+        self.cond_list_widget.clear()
+        for cond in condition_list:
+            if "^" in cond:
+                index, name = cond.split("^")
+                self.conditions[name] = int(index)
+                self.cond_list_widget.addItem(f"{name} ({index})")
+        self.log(f"[조건식 로드] 총 {len(self.conditions)}개 조건식 불러옴")
+
+    def _start_selected_condition(self):
+        """UI에서 선택된 조건식 실시간 감시 시작"""
+        item = self.cond_list_widget.currentItem()
+        if not item:
+            QMessageBox.warning(self, "선택 오류", "조건식을 선택하세요.")
+            return
+
+        cond_name = item.text().split("(")[0].strip()
+        if cond_name not in self.conditions:
+            QMessageBox.warning(self, "오류", f"조건식 '{cond_name}' 찾을 수 없음")
+            return
+
+        cond_index = self.conditions[cond_name]
+        # 이미 등록된 조건식이면 중복 등록 방지
+        if getattr(self, "active_condition", None) == (cond_name, cond_index):
+            self.log(f"[조건식 감시 이미 활성화] {cond_name} (index={cond_index})")
+            return
+
+        try:
+            screen_no = "0101"  # 화면번호는 다른 곳과 겹치지 않게
+            ret = self.kiwoom.dynamicCall(
+                "SendCondition(QString, QString, int, int)",
+                [screen_no, cond_name, cond_index, 1]
+            )
+            if ret == 1:
+                self.active_condition = (cond_name, cond_index)  # 등록 상태 기록
+            self.log(f"[조건식 감시 시작] {cond_name} (index={cond_index}) -> {ret}")
+        except Exception as e:
+            self.log(f"[조건식 감시 실패] {cond_name} -> {e}")
+
+    def _on_receive_real_condition(self, sScrNo, codeList, conditionName, condIndex, eventType):
+        codes = codeList.split(";")
+        for code in codes:
+            if eventType == 1:  # 편입
+                self.on_condition_enter(code, conditionName)
+            elif eventType == 2:  # 이탈
+                self.on_condition_exit(code, conditionName)
+    def on_condition_enter(self, code, condition_name):
+        """조건식 편입 이벤트"""
+        self.log(f"[조건식 편입] {condition_name} → {code}")
+        # -------------------------------
+        # 모니터 종목 UI 등록
+        # -------------------------------
+        if code not in self.monitor_list:
+            self.monitor_list.append(code)
+            # 종목 이름 가져오기
+            try:
+                name = self.kiwoom.dynamicCall("GetMasterCodeName(QString)", code)
+            except Exception:
+                name = "Unknown"
+
+            # UI에 표시: 이름(코드) | 조건
+            self.list_widget.addItem(f"{name}({code}) | 조건:{condition_name}")
+
+            # 실시간 등록
+            try:
+                self.kiwoom.dynamicCall(
+                    "SetRealReg(QString, QString, QString, QString)",
+                    "5000", code, "10;11;12;13", "1"
+                )
+            except Exception:
+                pass
+
+            self.log(f"[모니터 등록] 조건식 편입 → {name}({code})")
+
+    def on_condition_exit(self, code, condition_name):
+        """조건식 이탈 이벤트"""
+        self.log(f"[조건식 이탈] {condition_name} → {code}")
+        # 모니터 UI에서 제거
+        if code in self.monitor_list:
+            idx_to_remove = None
+            for i in range(self.list_widget.count()):
+                if self.list_widget.item(i).text().startswith(code):
+                    idx_to_remove = i
+                    break
+            if idx_to_remove is not None:
+                self.list_widget.takeItem(idx_to_remove)
+            self.monitor_list.remove(code)
+            self.log(f"[모니터 제거] 조건식 이탈 → {code}")
+
+    def _on_receive_tr_condition(self, sScrNo, codeList, conditionName, condIndex, nNext):
+        codes = codeList.split(";")
+        for code in codes:
+            if code:
+                self.on_condition_enter(code, conditionName)
+    # -----------------------------
     # 자동매매
     # -----------------------------
     def _toggle_auto(self):
         if self.btn_auto.isChecked():
             self.allocation_pct = float(self.spin_alloc.value())
+            self.fixed_qty = int(self.spin_fixed_qty.value())
+            self.buy_mode = self.combo_buy_mode.currentText()
             self.take_profit_pct = float(self.spin_take.value())
             self.stop_loss_pct = float(self.spin_stop.value())
+
             self.btn_auto.setText("자동매매 ON (Running)")
-            self.log("자동매매 시작")
+            self.log(f"자동매매 시작 - 매수 방식:{self.buy_mode}")
         else:
             self.btn_auto.setText("자동매매 OFF")
             self.log("자동매매 중지")
@@ -746,8 +990,15 @@ class KiwoomAutoTrader(QMainWindow):
                     self.log(f"[AUTO] 손절 매도 -> {code} qty={qty} price={price} loss={change_pct:.2f}%")
 
     def _compute_qty(self, price):
+        mode = self.combo_buy_mode.currentText()
+
+        # ---- 수량 입력 방식 ----
+        if mode == "고정 수량":
+            return max(int(self.spin_fixed_qty.value()), 1)
+
+        # ---- 비중(%) 방식 ----
         assumed_total = 1_000_000
-        amount = assumed_total * (self.allocation_pct / 100.0)
+        amount = assumed_total * (self.spin_alloc.value() / 100.0)
         qty = int(amount / price) if price > 0 else 0
         return max(qty, 1)
 
